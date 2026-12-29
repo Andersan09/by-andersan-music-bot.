@@ -84,7 +84,7 @@ async function sendPreview(ctx, track) {
   if (!response.ok) throw new Error('Preview download returned ' + response.status);
 
   const contentType = response.headers.get('content-type') || '';
-  if (/text\/html|application\/json/i.test(contentType)) {
+  if (contentType.toLowerCase().includes('text/html') || contentType.toLowerCase().includes('application/json')) {
     throw new Error('Preview URL did not return an audio file');
   }
 
