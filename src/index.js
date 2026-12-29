@@ -51,7 +51,7 @@ function rememberPreview(track) {
 }
 
 function previewKeyboard(track) {
-  if (!track.preview || !/^\\d{1,20}$/.test(String(track.id))) return undefined;
+  if (!track.preview || !/^\d{1,20}$/.test(String(track.id))) return undefined;
 
   rememberPreview(track);
   return Markup.inlineKeyboard([
@@ -61,8 +61,10 @@ function previewKeyboard(track) {
 
 function safeFileName(title, artist) {
   const clean = value => String(value || '')
-    .replace(/[\\\\/:*?"<>|\\u0000-\\u001f]/g, '')
-    .replace(/\\s+/g, ' ')
+    .split('')
+    .filter(ch => ch.charCodeAt(0) >= 32 && !'\\/:*?"<>|'.includes(ch))
+    .join('')
+    .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 70);
   return (clean(title) || 'track') + ' - ' + (clean(artist) || 'artist') + '.mp3';
@@ -82,7 +84,7 @@ async function sendPreview(ctx, track) {
   if (!response.ok) throw new Error('Preview download returned ' + response.status);
 
   const contentType = response.headers.get('content-type') || '';
-  if (/text\\/html|application\\/json/i.test(contentType)) {
+  if (/text\/html|application\/json/i.test(contentType)) {
     throw new Error('Preview URL did not return an audio file');
   }
 
@@ -138,10 +140,10 @@ async function showSearch(ctx, query) {
         ? '<i>Есть короткое MP3-превью. Нажми кнопку ниже, и бот отправит аудиофайл прямо сюда.</i>'
         : '<i>Для этого трека каталог не предоставил MP3-превью.</i>';
 
-      const caption = '<b>' + (i + 1) + '. ' + title + '</b>\\n' +
-        '👤 ' + artist + '\\n' +
-        '💿 ' + album + '\\n' +
-        '⏱ ' + duration + '\\n\\n' + description;
+      const caption = '<b>' + (i + 1) + '. ' + title + '</b>\n' +
+        '👤 ' + artist + '\n' +
+        '💿 ' + album + '\n' +
+        '⏱ ' + duration + '\n\n' + description;
 
       const keyboard = previewKeyboard(track);
       const extra = {
@@ -165,10 +167,10 @@ async function showSearch(ctx, query) {
 }
 
 bot.start(ctx => ctx.reply(
-  '🎧 <b>BY ANDERSAN MUSIC BOT</b>\\n\\n' +
+  '🎧 <b>BY ANDERSAN MUSIC BOT</b>\n\n' +
   'Ищи музыку по названию или исполнителю. Я покажу найденные треки и обложки. ' +
-  'Если каталог предоставляет MP3-превью, нажми кнопку под треком: бот отправит аудиофайл прямо в Telegram.\\n\\n' +
-  'Примечание: превью обычно длится около 30 секунд, полные версии доступны не для всех треков.\\n\\n' +
+  'Если каталог предоставляет MP3-превью, нажми кнопку под треком: бот отправит аудиофайл прямо в Telegram.\n\n' +
+  'Примечание: превью обычно длится около 30 секунд, полные версии доступны не для всех треков.\n\n' +
   'Отправь название песни или исполнителя.',
   { parse_mode: 'HTML' }
 ));
@@ -177,7 +179,7 @@ bot.command('help', ctx => ctx.reply(
   'Отправь название песни или исполнителя. Под треками с доступным превью появится кнопка «Получить MP3-файл». Бот отправляет аудио прямо в чат. Превью короткие, около 30 секунд.'
 ));
 
-bot.action(/^preview_(\\d{1,20})$/, async ctx => {
+bot.action(/^preview_(\d{1,20})$/, async ctx => {
   const id = ctx.match[1];
   const track = previewCache.get(id);
 
