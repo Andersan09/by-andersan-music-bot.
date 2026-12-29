@@ -1,4 +1,4 @@
-const { Telegraf, Markup } = require('telegraf');
+const { Telegraf, Markup, Input } = require('telegraf');
 
 const token = process.env.BOT_TOKEN;
 if (!token) {
@@ -8,96 +8,193 @@ if (!token) {
 
 const bot = new Telegraf(token);
 const PAGE_SIZE = 5;
+const PREVIEW_CACHE_TTL = 15 * 60 * 1000;
+const MAX_PREVIEW_BYTES = 20 * 1024 * 1024;
+const previewCache = new Map();
 
 function esc(value = '') {
   return String(value).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 }
 
-function platformLinks(query) {
-  const q = encodeURIComponent(query);
-  return [
-    [ 'Spotify', `https://open.spotify.com/search/${q}` ],
-    [ 'Яндекс Музыка', `https://music.yandex.ru/search?text=${q}` ],
-    [ 'SoundCloud', `https://soundcloud.com/search?q=${q}` ],
-    [ 'YouTube Music', `https://music.youtube.com/search?q=${q}` ]
-  ];
-}
-
 async function searchDeezer(query) {
-  const url = `https://api.deezer.com/search/track?q=${encodeURIComponent(query)}&limit=10`;
-  const response = await fetch(url, { headers: { 'User-Agent': 'BY-ANDERSAN-MUSIC-BOT/1.0' } });
-  if (!response.ok) throw new Error(`Deezer returned ${response.status}`);
+  const url = 'https://api.deezer.com/search/track?q=' +
+    encodeURIComponent(query) + '&limit=10';
+  const response = await fetch(url, {
+    headers: { 'User-Agent': 'BY-ANDERSAN-MUSIC-BOT/1.0' }
+  });
+  if (!response.ok) throw new Error('Deezer returned ' + response.status);
+
   const data = await response.json();
   if (data.error) throw new Error(data.error.message || 'Music search failed');
   return data.data || [];
 }
 
-function trackKeyboard(track, index) {
-  const rows = [];
-  if (track.link) rows.push([Markup.button.url('Открыть трек', track.link)]);
-  if (track.preview) rows.push([Markup.button.url('▶️ Прослушать превью', track.preview)]);
-  return Markup.inlineKeyboard(rows);
+function rememberPreview(track) {
+  const now = Date.now();
+
+  for (const [id, item] of previewCache.entries()) {
+    if (item.expiresAt <= now) previewCache.delete(id);
+  }
+
+  const id = String(track.id);
+  previewCache.set(id, {
+    url: track.preview,
+    title: track.title || 'Unknown track',
+    artist: track.artist?.name || 'Unknown artist',
+    expiresAt: now + PREVIEW_CACHE_TTL
+  });
+
+  while (previewCache.size > 250) {
+    const oldestId = previewCache.keys().next().value;
+    previewCache.delete(oldestId);
+  }
+}
+
+function previewKeyboard(track) {
+  if (!track.preview || !/^\\d{1,20}$/.test(String(track.id))) return undefined;
+
+  rememberPreview(track);
+  return Markup.inlineKeyboard([
+    [Markup.button.callback('📥 Получить MP3-файл · 30 сек', 'preview_' + track.id)]
+  ]);
+}
+
+function safeFileName(title, artist) {
+  const clean = value => String(value || '')
+    .replace(/[\\\\/:*?"<>|\\u0000-\\u001f]/g, '')
+    .replace(/\\s+/g, ' ')
+    .trim()
+    .slice(0, 70);
+  return (clean(title) || 'track') + ' - ' + (clean(artist) || 'artist') + '.mp3';
+}
+
+async function sendPreview(ctx, track) {
+  const parsedUrl = new URL(track.url);
+  if (parsedUrl.protocol !== 'https:' ||
+      !(parsedUrl.hostname === 'dzcdn.net' || parsedUrl.hostname.endsWith('.dzcdn.net'))) {
+    throw new Error('Unexpected preview host');
+  }
+
+  const response = await fetch(parsedUrl.toString(), {
+    headers: { 'User-Agent': 'BY-ANDERSAN-MUSIC-BOT/1.0' }
+  });
+
+  if (!response.ok) throw new Error('Preview download returned ' + response.status);
+
+  const contentType = response.headers.get('content-type') || '';
+  if (/text\\/html|application\\/json/i.test(contentType)) {
+    throw new Error('Preview URL did not return an audio file');
+  }
+
+  const contentLength = Number(response.headers.get('content-length') || 0);
+  if (contentLength > MAX_PREVIEW_BYTES) {
+    throw new Error('Preview file is larger than the allowed limit');
+  }
+
+  const audioBuffer = Buffer.from(await response.arrayBuffer());
+  if (!audioBuffer.length) throw new Error('Preview file is empty');
+  if (audioBuffer.length > MAX_PREVIEW_BYTES) {
+    throw new Error('Preview file is larger than the allowed limit');
+  }
+
+  await ctx.replyWithAudio(
+    Input.fromBuffer(audioBuffer, safeFileName(track.title, track.artist)),
+    {
+      title: track.title,
+      performer: track.artist,
+      caption: '🎧 MP3-превью из каталога Deezer. Это короткий фрагмент, не полная версия песни.'
+    }
+  );
 }
 
 async function showSearch(ctx, query) {
   const clean = query.trim().slice(0, 180);
   if (!clean) return ctx.reply('Напиши название песни или исполнителя.');
+
   await ctx.reply('🔎 Ищу музыку…');
+
   try {
     const tracks = await searchDeezer(clean);
-    const links = platformLinks(clean);
     if (!tracks.length) {
-      return ctx.reply('Ничего не нашёл в каталоге. Попробуй другое название.', {
-        ...Markup.inlineKeyboard(links.map(([name, url]) => [Markup.button.url(name, url)]))
-      });
+      return ctx.reply('Ничего не нашёл в каталоге. Попробуй другое название.');
     }
 
-    await ctx.reply(`🎵 Результаты по запросу: <b>${esc(clean)}</b>`, { parse_mode: 'HTML' });
+    await ctx.reply('🎵 Результаты по запросу: <b>' + esc(clean) + '</b>', {
+      parse_mode: 'HTML'
+    });
+
     for (const [i, track] of tracks.slice(0, PAGE_SIZE).entries()) {
       const title = esc(track.title);
-      const artist = esc(track.artist?.name || 'Неизвестный исполнитель');
+      const artistName = track.artist?.name || 'Неизвестный исполнитель';
+      const artist = esc(artistName);
       const album = esc(track.album?.title || '');
-      const duration = track.duration ? `${Math.floor(track.duration / 60)}:${String(track.duration % 60).padStart(2, '0')}` : '—';
-      const text = `<b>${i + 1}. ${title}</b>\n👤 ${artist}\n💿 ${album}\n⏱ ${duration}\n\n<i>Доступно официальное прослушивание и короткое превью, если оно предоставлено каталогом.</i>`;
-      const keyboard = [];
-      if (track.link) keyboard.push([Markup.button.url('Открыть трек', track.link)]);
-      if (track.preview) keyboard.push([Markup.button.url('▶️ Превью', track.preview)]);
+      const duration = track.duration
+        ? Math.floor(track.duration / 60) + ':' +
+          String(track.duration % 60).padStart(2, '0')
+        : '—';
+
+      const hasPreview = Boolean(track.preview);
+      const description = hasPreview
+        ? '<i>Есть короткое MP3-превью. Нажми кнопку ниже, и бот отправит аудиофайл прямо сюда.</i>'
+        : '<i>Для этого трека каталог не предоставил MP3-превью.</i>';
+
+      const caption = '<b>' + (i + 1) + '. ' + title + '</b>\\n' +
+        '👤 ' + artist + '\\n' +
+        '💿 ' + album + '\\n' +
+        '⏱ ' + duration + '\\n\\n' + description;
+
+      const keyboard = previewKeyboard(track);
+      const extra = {
+        parse_mode: 'HTML',
+        ...(keyboard ? { reply_markup: keyboard.reply_markup } : {})
+      };
+
       if (track.album?.cover_medium) {
         await ctx.replyWithPhoto(track.album.cover_medium, {
-          caption: text,
-          parse_mode: 'HTML',
-          ...(keyboard.length ? { reply_markup: Markup.inlineKeyboard(keyboard).reply_markup } : {})
+          caption,
+          ...extra
         });
       } else {
-        await ctx.reply(text, {
-          parse_mode: 'HTML',
-          ...(keyboard.length ? { reply_markup: Markup.inlineKeyboard(keyboard).reply_markup } : {})
-        });
+        await ctx.reply(caption, extra);
       }
     }
-    await ctx.reply('🌐 Поиск на других платформах:', {
-      ...Markup.inlineKeyboard(links.map(([name, url]) => [Markup.button.url(name, url)]))
-    });
   } catch (error) {
     console.error('Search error:', error);
-    await ctx.reply('Не удалось выполнить поиск сейчас. Попробуй позже или открой поиск на музыкальных платформах ниже.', {
-      ...Markup.inlineKeyboard(platformLinks(clean).map(([name, url]) => [Markup.button.url(name, url)]))
-    });
+    await ctx.reply('Не удалось выполнить поиск сейчас. Попробуй ещё раз немного позже.');
   }
 }
 
 bot.start(ctx => ctx.reply(
-  '🎧 <b>BY ANDERSAN MUSIC BOT</b>\n\nИщи музыку по названию или исполнителю. Я покажу треки, обложки, ссылки и доступные превью.\n\nОтправь название песни или исполнителя.',
-  { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('🔍 Как искать', 'help')]]) }
-));
-
-bot.action('help', ctx => ctx.answerCbQuery().then(() =>
-  ctx.reply('Просто отправь название трека или имя исполнителя. Для защищённых треков бот показывает официальные ссылки и доступные превью, а не обходит ограничения платформ.')
+  '🎧 <b>BY ANDERSAN MUSIC BOT</b>\\n\\n' +
+  'Ищи музыку по названию или исполнителю. Я покажу найденные треки и обложки. ' +
+  'Если каталог предоставляет MP3-превью, нажми кнопку под треком: бот отправит аудиофайл прямо в Telegram.\\n\\n' +
+  'Примечание: превью обычно длится около 30 секунд, полные версии доступны не для всех треков.\\n\\n' +
+  'Отправь название песни или исполнителя.',
+  { parse_mode: 'HTML' }
 ));
 
 bot.command('help', ctx => ctx.reply(
-  'Отправь название песни или исполнителя. Команды: /start, /help.'
+  'Отправь название песни или исполнителя. Под треками с доступным превью появится кнопка «Получить MP3-файл». Бот отправляет аудио прямо в чат. Превью короткие, около 30 секунд.'
 ));
+
+bot.action(/^preview_(\\d{1,20})$/, async ctx => {
+  const id = ctx.match[1];
+  const track = previewCache.get(id);
+
+  if (!track || track.expiresAt <= Date.now()) {
+    previewCache.delete(id);
+    return ctx.answerCbQuery('Превью устарело. Найди трек ещё раз.', { show_alert: true });
+  }
+
+  await ctx.answerCbQuery('Отправляю MP3-файл…');
+
+  try {
+    await sendPreview(ctx, track);
+  } catch (error) {
+    console.error('Preview send error:', error);
+    await ctx.reply('Не получилось отправить этот MP3-файл. Попробуй другое превью или повтори поиск позже.');
+  }
+});
 
 bot.on('text', async ctx => {
   const text = ctx.message.text || '';
@@ -105,7 +202,8 @@ bot.on('text', async ctx => {
   await showSearch(ctx, text);
 });
 
-bot.catch((err) => console.error('Telegram bot error:', err));
+bot.catch(err => console.error('Telegram bot error:', err));
+
 bot.launch().then(() => console.log('BY ANDERSAN MUSIC BOT is running.'));
 
 process.once('SIGINT', () => bot.stop('SIGINT'));
